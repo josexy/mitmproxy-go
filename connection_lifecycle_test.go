@@ -598,6 +598,90 @@ func TestClientDisconnectCancelsPendingExchange(t *testing.T) {
 	}
 }
 
+func TestCloseRequestDisconnectCancelsPausedInterceptor(t *testing.T) {
+	for _, entry := range proxyEntryPoints {
+		for _, responsePhase := range []bool{false, true} {
+			for _, reset := range []bool{false, true} {
+				for _, trailing := range []bool{false, true} {
+					// Serial mode uses its existing non-consuming watcher. Trailing
+					// bytes exercise the terminal reader of the pipeline path.
+					if entry.depth == 1 && trailing {
+						continue
+					}
+					t.Run(fmt.Sprintf("%s/response=%v/reset=%v/trailing=%v", entry.name, responsePhase, reset, trailing), func(t *testing.T) {
+						upstream := startFixedBodyOrigin(t, "ok")
+						entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+						defer close(release)
+						interceptor := WithHTTPInterceptor(func(ctx context.Context, req *http.Request, next HTTPDelegatedInvoker) (*http.Response, error) {
+							if req.URL.Path != "/pause" {
+								return next.Invoke(req)
+							}
+							body, err := io.ReadAll(req.Body)
+							if err != nil {
+								return nil, err
+							}
+							req.Body = io.NopCloser(strings.NewReader(string(body)))
+							var response *http.Response
+							if responsePhase {
+								var err error
+								response, err = next.Invoke(req)
+								if err != nil {
+									return nil, err
+								}
+								defer response.Body.Close()
+							}
+							close(entered)
+							select {
+							case <-req.Context().Done():
+								close(canceled)
+							case <-release:
+							}
+							return nil, ErrDropHTTP
+						})
+						conn, _ := connectThroughProxy(t, entry, upstream, interceptor)
+						extra := ""
+						if trailing {
+							extra = "GET /must-not-parse HTTP/1.1\r\nHost: ignored\r\n\r\n"
+						}
+						if _, err := fmt.Fprintf(conn, "POST http://%s/pause HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbody%s", upstream, upstream, extra); err != nil {
+							t.Fatal(err)
+						}
+						waitClosed(t, entered, "interceptor entry")
+						if reset {
+							if err := conn.SetLinger(0); err != nil {
+								t.Fatal(err)
+							}
+							conn.Close()
+						} else {
+							conn.CloseWrite()
+						}
+						waitClosed(t, canceled, "paused close-request cancellation")
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestCloseRequestStillDeliversFinalResponse(t *testing.T) {
+	for _, entry := range proxyEntryPoints {
+		t.Run(entry.name, func(t *testing.T) {
+			upstream := startFixedBodyOrigin(t, "final response")
+			conn, reader := connectThroughProxy(t, entry, upstream)
+			if _, err := fmt.Fprintf(conn, "GET http://%s/final HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", upstream, upstream); err != nil {
+				t.Fatal(err)
+			}
+			response, body := readProxyResponse(t, reader, http.MethodGet)
+			if response.StatusCode != 200 || body != "final response" {
+				t.Fatalf("final response: %d %q", response.StatusCode, body)
+			}
+			if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("connection did not close after final response: %v", err)
+			}
+		})
+	}
+}
+
 // startOpaqueUpgradeOrigin answers ordinary requests with "ok" and switches a
 // request for `Upgrade: tcp` to an echo of the raw stream. A request that
 // arrives without the upgrade headers, with proxy credentials, or with the
