@@ -163,6 +163,8 @@ handler, err := mitmproxy.NewMitmProxyHandler(
 
 Interceptors may be called concurrently: for pipelined requests on the same HTTP/1.1 connection, for HTTP/2 streams, and for independent clients. Interceptors that share mutable state must synchronize it.
 
+For intercepted HTTPS over HTTP/2, the proxy initializes the upstream HTTP/2 connection before entering the interceptor, using the captured connection fingerprint. This prevents a paused first request from leaving the TLS connection waiting for its HTTP/2 preface until the origin closes it. Only connection setup is sent at this point; request headers and body are forwarded when the interceptor calls `Invoke`, with its final edits. An idle connection closed while paused is replaced through the normal transport lifecycle.
+
 ### Response bodies
 
 An interceptor may invoke upstream more than once. Close the body of any invoked response you do not return; any left open are released once the returned response finishes. On HTTP/1, invoking again while an earlier response body of the same exchange is still open sends the new request on a separate upstream connection, because the earlier response would otherwise block it on the shared pipelined connection.

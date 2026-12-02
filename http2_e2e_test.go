@@ -28,6 +28,141 @@ type http2E2EObservation struct {
 
 type http2E2EInterceptorContextKey struct{}
 
+func TestTLSHTTP2PrefaceBeforePausedInterceptor(t *testing.T) {
+	dir := t.TempDir()
+	caCertPath, caKeyPath, certPath, keyPath := writeTestCertificates(t, dir)
+	certificate, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := listenLocalhostForFingerprintTest(t)
+	originCtx, cancelOrigin := context.WithCancel(t.Context())
+	t.Cleanup(cancelOrigin)
+	preface := make(chan error, 1)
+	requests := make(chan *http.Request, 1)
+	originDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			originDone <- err
+			return
+		}
+		defer conn.Close()
+		tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: []string{"h2"}})
+		if err := tlsConn.HandshakeContext(originCtx); err != nil {
+			originDone <- err
+			return
+		}
+		// Model an origin's short HTTP/2 preface deadline. TLS alone must not
+		// leave this connection idle throughout an unbounded breakpoint pause.
+		_ = tlsConn.SetReadDeadline(time.Now().Add(time.Second))
+		buffered := newBufConn(tlsConn)
+		got, err := buffered.Peek(len(http2ClientPreface))
+		if err == nil && string(got) != http2ClientPreface {
+			err = errors.New("invalid HTTP/2 preface")
+		}
+		preface <- err
+		if err != nil {
+			originDone <- err
+			return
+		}
+		_ = tlsConn.SetReadDeadline(time.Time{})
+		originDone <- serveHTTP2Conn(originCtx, buffered, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests <- r
+			_, _ = io.WriteString(w, "ok")
+		}), nil, false)
+	}()
+	paused, release := make(chan struct{}), make(chan struct{})
+	proxyAddr, proxyErrors := startHTTP2E2EProxy(t, caCertPath, caKeyPath, certPath, func(ctx context.Context, req *http.Request, next HTTPDelegatedInvoker) (*http.Response, error) {
+		close(paused)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		req = req.Clone(req.Context())
+		req.URL.RawQuery = "aaa=bbb"
+		req.Header.Set("Vvv", "vvvv")
+		return next.Invoke(req)
+	})
+	resume := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(resume)
+	tunnel := connectProxyTunnel(t, proxyAddr, listener.Addr().String())
+	downstream := tls.Client(tunnel, &tls.Config{ServerName: "localhost", InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err := downstream.HandshakeContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	transport := newSingleUseHTTP2Transport(t, downstream)
+	request := newOrderedHTTP2Request(t, "https://"+listener.Addr().String()+"/sse", testHTTP2E2EFingerprint(t))
+	done := make(chan error, 1)
+	go func() {
+		response, err := transport.RoundTrip(request)
+		if err == nil {
+			data, readErr := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if readErr != nil || response.StatusCode != 200 || string(data) != "ok" {
+				err = fmt.Errorf("status=%d body=%q error=%v", response.StatusCode, data, readErr)
+			}
+		}
+		done <- err
+	}()
+	select {
+	case <-paused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not pause")
+	}
+	select {
+	case err := <-preface:
+		if err != nil {
+			t.Fatalf("upstream preface expired while interceptor paused: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("preface not sent before pause")
+	}
+	select {
+	case <-requests:
+		t.Fatal("request forwarded before Execute")
+	case <-time.After(50 * time.Millisecond):
+	}
+	resume()
+	select {
+	case err := <-done:
+		if err != nil {
+			select {
+			case e := <-proxyErrors:
+				t.Logf("proxy error: %v", e)
+			default:
+			}
+			select {
+			case e := <-originDone:
+				t.Logf("origin error: %v", e)
+			default:
+			}
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("released request did not finish")
+	}
+	select {
+	case req := <-requests:
+		if req.URL.RawQuery != "aaa=bbb" || req.Header.Get("Vvv") != "vvvv" {
+			t.Fatalf("edits lost: %s %v", req.URL, req.Header)
+		}
+	default:
+		t.Fatal("request did not reach origin")
+	}
+	transport.Close()
+	cancelOrigin()
+	select {
+	case err := <-originDone:
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin did not shut down")
+	}
+}
+
 func TestHTTP2UpstreamExchangeTimingThroughProxy(t *testing.T) {
 	dir := t.TempDir()
 	caCertPath, caKeyPath, serverCertPath, _ := writeTestCertificates(t, dir)

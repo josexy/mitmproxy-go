@@ -2962,6 +2962,18 @@ func (r *mitmProxyHandler) roundTripWithInvoker(ctx context.Context, req *http.R
 	}
 	// Only one http interceptor will be invoked
 	if intercept && connCtx.config.httpInt != nil {
+		// Finish the upstream HTTP/2 connection handshake before an interceptor
+		// can pause the first request. TLS was established to mirror ALPN, but
+		// the server may close that connection while waiting for our preface.
+		// This sends connection setup only; request headers/body still wait for
+		// the delegated invocation and use its final edits and route.
+		if transport := connCtx.currentTransport(); transport != nil && req.URL.Scheme == "https" && transport.shouldUseHTTP2(req) {
+			if prepared, prepareErr := prepareHTTP2Request(req); prepareErr == nil {
+				if connection, key, connectErr := transport.getHTTP2ClientConn(prepared.Context(), prepared); connectErr == nil {
+					transport.releaseHTTP2ClientConnLease(prepared.Context(), key, connection)
+				}
+			}
+		}
 		response, err = connCtx.config.httpInt(ctx, req, profiledInvoker)
 	} else {
 		response, err = profiledInvoker.Invoke(req)
