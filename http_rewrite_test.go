@@ -587,3 +587,63 @@ func TestExactRequestChunkedKnownLength(t *testing.T) {
 		t.Fatal("with exact override:", err)
 	}
 }
+
+// Cancel after accepting the write, as a peer closing immediately after receipt
+// can race the terminal observer. A write failure must still remain a failure.
+type http1CancelAfterWrite struct {
+	cancel context.CancelFunc
+	fail   bool
+}
+
+func (w http1CancelAfterWrite) Write(p []byte) (int, error) {
+	w.cancel()
+	if w.fail {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+func TestHTTP1SendObserverCompletionBeforeCancellation(t *testing.T) {
+	for _, mode := range []string{"fixed", "chunked", "bodyless", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, "GET", "http://example.test/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := &http.Response{StatusCode: 200, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok")), ContentLength: 2, Request: req}
+			if mode == "chunked" {
+				response.ContentLength = -1
+				response.TransferEncoding = []string{"chunked"}
+				response.Trailer = http.Header{"X-End": {"done"}}
+			}
+			if mode == "bodyless" {
+				response.StatusCode = 204
+				response.Body = http.NoBody
+				response.ContentLength = 0
+			}
+			var result HTTPResponseSendResult
+			calls := 0
+			if err := SetHTTPResponseSendObserver(response, func(sent HTTPResponseSendResult) { result = sent; calls++ }); err != nil {
+				t.Fatal(err)
+			}
+			err = writeHTTP1Response(http1CancelAfterWrite{cancel: cancel, fail: mode == "failed"}, response)
+			if calls != 1 {
+				t.Fatalf("observer calls = %d", calls)
+			}
+			if mode == "failed" {
+				if !errors.Is(err, io.ErrClosedPipe) || !errors.Is(result.Err, io.ErrClosedPipe) || !result.Canceled {
+					t.Fatalf("failed write = %v, observer = %+v", err, result)
+				}
+				return
+			}
+			size := int64(2)
+			if mode == "bodyless" {
+				size = 0
+			}
+			if err != nil || result.Err != nil || result.Canceled || result.BodyBytes != size || result.StartedAt.IsZero() || result.EndedAt.Before(result.StartedAt) {
+				t.Fatalf("completed write = %v, observer = %+v", err, result)
+			}
+		})
+	}
+}
