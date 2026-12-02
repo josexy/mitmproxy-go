@@ -3,9 +3,12 @@ package iocopy
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -50,6 +53,59 @@ func TestIoCopyBidirectional(t *testing.T) {
 		t.Fatalf("IoCopyBidirectional did not return after one side closed")
 	}
 }
+
+func TestIoCopyBidirectionalKeepsFirstResultDuringCleanup(t *testing.T) {
+	readErr := errors.New("upstream read failed")
+	for _, first := range []error{nil, readErr} {
+		t.Run(fmt.Sprint(first), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				interrupted := make(chan struct{})
+				releaseHalfClose := make(chan struct{})
+				interrupt := sync.OnceFunc(func() { close(interrupted) })
+				upstream := &relayResultConn{read: func() error {
+					if first != nil {
+						return first
+					}
+					return io.EOF
+				}}
+				client := &relayResultConn{
+					read:  func() error { <-interrupted; return net.ErrClosed },
+					close: func() error { interrupt(); return nil },
+					closeWrite: func() error {
+						interrupt()
+						<-releaseHalfClose
+						return nil
+					},
+				}
+				result := make(chan error, 1)
+				go func() { result <- IoCopyBidirectionalHalfClose(upstream, client, 0) }()
+				// Let the interrupted direction finish while the first direction
+				// is still in half-close cleanup.
+				synctest.Wait()
+				close(releaseHalfClose)
+				if err := <-result; !errors.Is(err, first) {
+					t.Fatalf("relay result = %v, want first result %v", err, first)
+				}
+			})
+		})
+	}
+}
+
+type relayResultConn struct {
+	read       func() error
+	close      func() error
+	closeWrite func() error
+}
+
+func (c *relayResultConn) Read([]byte) (int, error)    { return 0, c.read() }
+func (c *relayResultConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *relayResultConn) Close() error {
+	if c.close != nil {
+		return c.close()
+	}
+	return nil
+}
+func (c *relayResultConn) CloseWrite() error { return c.closeWrite() }
 
 // tcpPair returns the two ends of a loopback TCP connection.
 func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {

@@ -55,18 +55,27 @@ func IoCopyBidirectionalHalfClose(upstream, client io.ReadWriteCloser, idleTimeo
 	defer closeBoth()
 
 	var upstreamEnded atomic.Bool
-	errCh := make(chan error, 2)
+	var resultOnce sync.Once
+	var firstResult error
+	recordResult := func(err error) {
+		// Cleanup can wake the other direction with a closed-connection error.
+		// Record the transfer result before that cleanup starts.
+		resultOnce.Do(func() { firstResult = err })
+	}
+	done := make(chan struct{}, 2)
 	go func() {
 		var reader io.Reader = client
 		if idleTimeout > 0 {
 			reader = &halfClosedIdleReader{reader: client, ended: &upstreamEnded, timeout: idleTimeout}
 		}
 		err := IoCopy(upstream, reader)
+		recordResult(err)
 		closeBoth()
-		errCh <- err
+		done <- struct{}{}
 	}()
 	go func() {
 		err := IoCopy(client, upstream)
+		recordResult(err)
 		if err == nil && closeWrite(client) {
 			upstreamEnded.Store(true)
 			// The client direction may already be blocked in Read. It observes
@@ -74,15 +83,15 @@ func IoCopyBidirectionalHalfClose(upstream, client io.ReadWriteCloser, idleTimeo
 			if conn, ok := client.(readDeadliner); ok && idleTimeout > 0 {
 				_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
 			}
-			errCh <- nil
+			done <- struct{}{}
 			return
 		}
 		closeBoth()
-		errCh <- err
+		done <- struct{}{}
 	}()
-	first := <-errCh
-	<-errCh
-	return first
+	<-done
+	<-done
+	return firstResult
 }
 
 func closeWrite(w io.Writer) bool {
