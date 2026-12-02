@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -603,7 +604,25 @@ func (r *mitmProxyHandler) serveHTTP1Pipeline(
 			return waitWriter()
 		}
 		if item.request.Close {
-			return waitWriter()
+			// No further requests may be parsed after Connection: close. The
+			// final body has reached EOF, so this goroutine can own the reader
+			// while the writer waits for an interceptor/upstream response. Drain
+			// any trailing bytes without buffering them: a one-byte Peek would
+			// stop watching as soon as a client pipelined extra data.
+			watchDone := make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				_, err := io.Copy(io.Discard, fakerw.requestReader.reader)
+				if err == nil || isDownstreamClosedError(err) {
+					cancelSession()
+				}
+			}()
+			err := waitWriter()
+			// Wake and join the reader before releasing its session buffers.
+			// This is a terminal path; its deadline must never be cleared.
+			readState.terminateRead()
+			<-watchDone
+			return err
 		}
 	}
 }

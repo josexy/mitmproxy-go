@@ -27,7 +27,7 @@ An easy-to-use and flexible MITM proxy library for Go. It intercepts and inspect
 
 ## Installation
 
-Requires Go 1.27.3 or later.
+Requires Go 1.27.4 or later.
 
 ```bash
 go get github.com/josexy/mitmproxy-go/v2

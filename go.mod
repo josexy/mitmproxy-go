@@ -1,10 +1,10 @@
 module github.com/josexy/mitmproxy-go/v2
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/josexy/websocket v0.0.0-20260820071228-412d0f6b5891
-	github.com/josexy/xhttp v0.0.0-20261112014454-6087dd9bc960
+	github.com/josexy/xhttp v0.0.0-20261202071754-6de8a05fea2c
 	github.com/refraction-networking/utls v1.8.2
 	golang.org/x/net v0.58.0
 	golang.org/x/sys v0.47.0
