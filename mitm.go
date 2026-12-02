@@ -1765,6 +1765,9 @@ func writeHTTP1Response(dst io.Writer, response *http.Response) (err error) {
 	if err == nil {
 		err = writer.flush()
 	}
+	// A successful write and flush complete the send even if the peer closes
+	// before the terminal observer runs.
+	send.completed = err == nil
 	return err
 }
 
