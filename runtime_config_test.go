@@ -83,6 +83,23 @@ func TestRawTCPInterceptorRuntimeConfiguration(t *testing.T) {
 	}
 }
 
+func TestHTTP2ReceiveWindows(t *testing.T) {
+	for _, tc := range []struct {
+		conn, stream int
+		valid        bool
+	}{{0, 0, true}, {65535, 1, true}, {16 << 20, 64 << 10, true}, {65534, 1, false}, {0, -1, false}, {-1, 0, false}} {
+		state := newRuntimeConfigStateFromOptions(newOptions(WithHTTP2ReceiveWindows(tc.conn, tc.stream)))
+		cfg, err := buildRuntimeConfig(state)
+		if !tc.valid {
+			if !errors.Is(err, ErrInvalidHTTP2ReceiveWindows) {
+				t.Fatalf("%+v: %v", tc, err)
+			}
+		} else if err != nil || cfg.state.http2ConnWindow != tc.conn || cfg.state.http2StreamWindow != tc.stream {
+			t.Fatalf("%+v: config %v, error %v", tc, cfg, err)
+		}
+	}
+}
+
 func TestHTTP1PipelineDepthConfiguration(t *testing.T) {
 	if got := newOptions().http1PipelineDepth; got != defaultHTTP1PipelineDepth {
 		t.Fatalf("default HTTP/1 pipeline depth = %d; want %d", got, defaultHTTP1PipelineDepth)

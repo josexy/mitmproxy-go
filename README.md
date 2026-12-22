@@ -411,6 +411,7 @@ To report a cache hit as zero DNS duration, a resolver calls `ReportDNSCacheHit(
 | `WithMaxHTTPHeaderBytes` | 1 MiB | Limit for HTTP/1 request headers parsed inside tunnels |
 | `WithHTTP1PipelineDepth` | 8 | Outstanding HTTP/1 requests per client connection; `1` disables pipelining |
 | `WithDisableHTTP2` | off | Force HTTP/1.1 upstream and disable h2c handling |
+| `WithHTTP2ReceiveWindows(connection, stream)` | xhttp defaults | Downstream HTTP/2 and h2c receive windows in bytes. Zero uses the default for that window. |
 | `WithSkipVerifySSLFromServer` | off | Skip upstream certificate verification (testing only) |
 | `WithUpstreamHTTPTrace` | off | Upstream HTTP and WebSocket handshake timing |
 | `WithRootCAs` | system roots | Additional trusted CAs for upstream servers |
@@ -429,6 +430,8 @@ To report a cache hit as zero DNS duration, a resolver calls `ReportDNSCacheHit(
 `WithIdleConnTimeout` bounds how long an idle HTTP keep-alive connection, together with the upstream connection pinned to it, is kept around. It also bounds how long a client may stay idle once the upstream side of a raw TCP tunnel has shut down its sending side.
 
 A client that closes, half-closes, or resets its connection ends everything pending on it at once; a close and a half-close look the same to the proxy. HTTP/1 exchanges still waiting for upstream are canceled and their responses are not delivered, and a raw TCP tunnel closes its upstream connection. An upstream server that shuts down its sending side is relayed gracefully instead: the client reads every byte and then EOF, while its own data keeps flowing until it closes.
+
+`WithHTTP2ReceiveWindows(16<<20, 64<<10)` leaves connection credit for sibling uploads while an interceptor holds a stream. Choose limits according to concurrency and available memory. The connection range is 65,535–2,147,483,647 and the stream range is 1–2,147,483,647. These limits do not control the upstream peer.
 
 `WithHTTP1PipelineDepth` bounds the HTTP/1 requests on one client connection that have not finished writing back. Requests for the same origin are pipelined on one upstream HTTP/1.1 connection; requests for different origins use separate upstream connections and may run concurrently. Responses are always returned in the client's request order. `Expect: 100-continue`, protocol upgrades, and connection-closing requests remain ordering barriers.
 

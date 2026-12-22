@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -22,6 +23,7 @@ var (
 	ErrInvalidHTTPHeaderSize           = errors.New("HTTP header size must be greater than 0")
 	ErrInvalidHandshakeTimeout         = errors.New("handshake timeout must be greater than 0")
 	ErrInvalidHTTP1PipelineDepth       = errors.New("HTTP/1 pipeline depth must be greater than 0")
+	ErrInvalidHTTP2ReceiveWindows      = errors.New("HTTP/2 receive windows must be zero or within 65535..2147483647 for connections and 1..2147483647 for streams")
 )
 
 type RuntimeConfigManager interface {
@@ -86,6 +88,8 @@ type runtimeConfigState struct {
 	handshakeTimeout      time.Duration
 	maxHTTPHeaderBytes    int
 	http1PipelineDepth    int
+	http2ConnWindow       int
+	http2StreamWindow     int
 	wsMaxFramesPerForward int
 	wsMaxMessageBytes     int64
 	wsMaxBufferedBytes    int64
@@ -131,6 +135,8 @@ func newRuntimeConfigStateFromOptions(opts *options) runtimeConfigState {
 		handshakeTimeout:      opts.handshakeTimeout,
 		maxHTTPHeaderBytes:    opts.maxHTTPHeaderBytes,
 		http1PipelineDepth:    opts.http1PipelineDepth,
+		http2ConnWindow:       opts.http2ConnWindow,
+		http2StreamWindow:     opts.http2StreamWindow,
 		wsMaxFramesPerForward: opts.wsMaxFramesPerForward,
 		wsMaxMessageBytes:     opts.wsMaxMessageBytes,
 		wsMaxBufferedBytes:    opts.wsMaxBufferedBytes,
@@ -175,6 +181,10 @@ func buildRuntimeConfig(state runtimeConfigState) (*runtimeConfig, error) {
 	}
 	if state.http1PipelineDepth <= 0 {
 		return nil, ErrInvalidHTTP1PipelineDepth
+	}
+	if (state.http2ConnWindow != 0 && state.http2ConnWindow < 65535) || state.http2ConnWindow > math.MaxInt32 ||
+		state.http2StreamWindow < 0 || state.http2StreamWindow > math.MaxInt32 {
+		return nil, ErrInvalidHTTP2ReceiveWindows
 	}
 	if state.handshakeTimeout <= 0 {
 		return nil, ErrInvalidHandshakeTimeout

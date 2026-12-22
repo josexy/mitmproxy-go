@@ -57,6 +57,8 @@ type options struct {
 	handshakeTimeout   time.Duration
 	maxHTTPHeaderBytes int
 	http1PipelineDepth int
+	http2ConnWindow    int
+	http2StreamWindow  int
 
 	wsMaxFramesPerForward int // Max frames channel size per single websocket forward
 	wsMaxMessageBytes     int64
@@ -347,6 +349,16 @@ func WithHTTP1PipelineDepth(depth int) Option {
 func WithSkipVerifySSLFromServer() Option {
 	return OptionFunc(func(o *options) {
 		o.skipVerifySSL = true
+	})
+}
+
+// WithHTTP2ReceiveWindows sets downstream HTTP/2 connection and stream
+// receive windows in bytes for TLS and h2c. Zero selects the xhttp default
+// for that window. Leave connection credit for other concurrent uploads.
+func WithHTTP2ReceiveWindows(connection, stream int) Option {
+	return OptionFunc(func(o *options) {
+		o.http2ConnWindow = connection
+		o.http2StreamWindow = stream
 	})
 }
 
