@@ -74,6 +74,12 @@ func serveHTTP2Conn(ctx context.Context, conn net.Conn, handler http.Handler, cf
 	}
 	if cfg != nil {
 		server.IdleTimeout = cfg.state.idleConnTimeout
+		if cfg.state.http2ConnWindow != 0 || cfg.state.http2StreamWindow != 0 {
+			server.HTTP2 = &http.HTTP2Config{
+				MaxReceiveBufferPerConnection: cfg.state.http2ConnWindow,
+				MaxReceiveBufferPerStream:     cfg.state.http2StreamWindow,
+			}
+		}
 	}
 
 	stop := make(chan struct{})
