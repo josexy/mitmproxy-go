@@ -935,8 +935,35 @@ func TestWebsocketInterceptorReceivesUpstreamHandshakeTiming(t *testing.T) {
 	}
 }
 
+// requestEndedGate lets an origin hold its response until the timing observer
+// has received request_ended. Transports report request_ended and
+// response_started from separate goroutines, so without it a fast origin can
+// have its first response byte observed first.
+type requestEndedGate chan struct{}
+
+func newRequestEndedGate() requestEndedGate { return make(requestEndedGate, 1) }
+
+func (g requestEndedGate) observe(event HTTPExchangeTimingEvent) {
+	if event.Phase == HTTPExchangeRequestEnded {
+		select {
+		case g <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// wait is bounded so that a missing event fails the test's own assertions.
+func (g requestEndedGate) wait() {
+	select {
+	case <-g:
+	case <-time.After(3 * time.Second):
+	}
+}
+
 func TestHTTPInterceptorReceivesUpstreamExchangeTiming(t *testing.T) {
+	requestEnded := newRequestEndedGate()
 	origin := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		requestEnded.wait()
 		_, _ = io.WriteString(writer, "timed response")
 	}))
 	defer origin.Close()
@@ -949,6 +976,7 @@ func TestHTTPInterceptorReceivesUpstreamExchangeTiming(t *testing.T) {
 		WithHTTPInterceptor(func(ctx context.Context, request *http.Request, next HTTPDelegatedInvoker) (*http.Response, error) {
 			observerAvailable <- ObserveHTTPExchangeTiming(ctx, func(event HTTPExchangeTimingEvent) {
 				events <- event
+				requestEnded.observe(event)
 			})
 			return next.Invoke(request)
 		}),

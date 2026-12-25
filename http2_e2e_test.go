@@ -166,7 +166,9 @@ func TestTLSHTTP2PrefaceBeforePausedInterceptor(t *testing.T) {
 func TestHTTP2UpstreamExchangeTimingThroughProxy(t *testing.T) {
 	dir := t.TempDir()
 	caCertPath, caKeyPath, serverCertPath, _ := writeTestCertificates(t, dir)
+	requestEnded := newRequestEndedGate()
 	originAddr := startH2CWireOrigin(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		requestEnded.wait()
 		_, _ = io.WriteString(writer, "timed h2 response")
 	}))
 
@@ -175,6 +177,7 @@ func TestHTTP2UpstreamExchangeTimingThroughProxy(t *testing.T) {
 	interceptor := func(ctx context.Context, request *http.Request, next HTTPDelegatedInvoker) (*http.Response, error) {
 		observerAvailable <- ObserveHTTPExchangeTiming(ctx, func(event HTTPExchangeTimingEvent) {
 			events <- event
+			requestEnded.observe(event)
 		})
 		return next.Invoke(request)
 	}
