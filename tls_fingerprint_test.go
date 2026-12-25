@@ -290,6 +290,151 @@ func TestStrictUTLSMirroringThroughProxy(t *testing.T) {
 	}
 }
 
+// TestMirroredKeySharesCompleteEveryNegotiatedGroup checks that the upstream
+// handshake completes whichever group the origin selects, and that the offered
+// key shares are still mirrored. From Go 1.27.5, crypto/tls clients offer
+// P-384 next to X25519MLKEM768, so uTLS must keep a private key for each share.
+func TestMirroredKeySharesCompleteEveryNegotiatedGroup(t *testing.T) {
+	caCertPath, caKeyPath, serverCertPath, serverKeyPath := writeTestCertificates(t, t.TempDir())
+	certificate, err := tls.LoadX509KeyPair(serverCertPath, serverKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	standardClient := func(conn net.Conn) (net.Conn, error) {
+		client := tls.Client(conn, &tls.Config{ServerName: "localhost", InsecureSkipVerify: true})
+		return client, client.Handshake()
+	}
+	firefoxClient := func(conn net.Conn) (net.Conn, error) {
+		client := utls.UClient(conn, &utls.Config{ServerName: "localhost", InsecureSkipVerify: true}, utls.HelloFirefox_120)
+		return client, client.Handshake()
+	}
+	for _, tc := range []struct {
+		name      string
+		handshake func(net.Conn) (net.Conn, error)
+		group     tls.CurveID
+	}{
+		{"crypto-tls", standardClient, tls.X25519MLKEM768},
+		{"crypto-tls", standardClient, tls.SecP256r1MLKEM768},
+		{"crypto-tls", standardClient, tls.SecP384r1MLKEM1024},
+		{"crypto-tls", standardClient, tls.CurveP384},
+		{"crypto-tls", standardClient, tls.CurveP521},
+		{"crypto-tls", standardClient, tls.X25519},
+		{"crypto-tls", standardClient, tls.CurveP256},
+		{"firefox", firefoxClient, tls.X25519},
+		{"firefox", firefoxClient, tls.CurveP256},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.name, tc.group), func(t *testing.T) {
+			type originResult struct {
+				raw   []byte
+				group tls.CurveID
+				err   error
+			}
+			origin := listenLocalhostForFingerprintTest(t)
+			defer origin.Close()
+			originCh := make(chan originResult, 1)
+			go func() {
+				conn, err := origin.Accept()
+				if err != nil {
+					originCh <- originResult{err: err}
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				captureConn := newClientHelloCaptureConn(conn)
+				tlsConn := tls.Server(captureConn, &tls.Config{
+					Certificates:     []tls.Certificate{certificate},
+					CurvePreferences: []tls.CurveID{tc.group},
+				})
+				if err := tlsConn.Handshake(); err != nil {
+					originCh <- originResult{err: err}
+					return
+				}
+				raw, err := captureConn.RawClientHello()
+				originCh <- originResult{raw: raw, group: tlsConn.ConnectionState().CurveID, err: err}
+				if _, err := http.ReadRequest(bufio.NewReader(tlsConn)); err == nil {
+					_, _ = io.WriteString(tlsConn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				}
+			}()
+
+			proxyErrCh := make(chan error, 4)
+			handler, err := NewMitmProxyHandler(
+				WithCACertPath(caCertPath),
+				WithCAKeyPath(caKeyPath),
+				WithRootCAs(serverCertPath),
+				WithErrorHandler(func(ec ErrorContext) {
+					select {
+					case proxyErrCh <- ec.Error:
+					default:
+					}
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer handler.Cleanup()
+			proxyLn := listenLocalhostForFingerprintTest(t)
+			proxyServer := &http.Server{Handler: handler}
+			go proxyServer.Serve(proxyLn)
+			defer proxyServer.Close()
+
+			conn := connectProxyTunnel(t, proxyLn.Addr().String(), origin.Addr().String())
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			captureConn := &writeCaptureConn{Conn: conn}
+			client, err := tc.handshake(captureConn)
+			if err != nil {
+				select {
+				case proxyErr := <-proxyErrCh:
+					t.Fatalf("client handshake: %v (proxy: %v)", err, proxyErr)
+				case <-time.After(time.Second):
+					t.Fatalf("client handshake: %v", err)
+				}
+			}
+			if _, err := fmt.Fprintf(client, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", origin.Addr()); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "ok" {
+				t.Fatalf("response = %s %q, %v", resp.Status, body, err)
+			}
+
+			result := <-originCh
+			if result.err != nil {
+				t.Fatalf("origin handshake: %v", result.err)
+			}
+			if result.group != tc.group {
+				t.Fatalf("negotiated group = %v, want %v", result.group, tc.group)
+			}
+			clientRaw, err := captureConn.RawClientHello()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, want := keyShareGroups(t, result.raw), keyShareGroups(t, clientRaw)
+			if len(want) == 0 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("upstream key share groups = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func keyShareGroups(t *testing.T, raw []byte) []utls.CurveID {
+	t.Helper()
+	var groups []utls.CurveID
+	for _, ext := range fingerprintRawClientHello(t, raw).Extensions {
+		if keyShare, ok := ext.(*utls.KeyShareExtension); ok {
+			for _, share := range keyShare.KeyShares {
+				groups = append(groups, share.Group)
+			}
+		}
+	}
+	return groups
+}
+
 func TestStrictUTLSMirroringFailsWithoutFallback(t *testing.T) {
 	raw := []byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x01}
 	_, err := clientHelloSpecFromRaw(raw, "localhost", []string{"http/1.1"})
